@@ -87,13 +87,18 @@ export function useMultiplayerSync() {
     
     // Use loadState to load the received game state
     const stateString = JSON.stringify(multiplayer.initialState);
-    const success = game.loadState(stateString);
+    const loadedState = game.loadState(stateString);
     
-    if (success) {
+    if (loadedState) {
       initialStateLoadedRef.current = true;
       lastInitialStateRef.current = stateKey;
+      
+      // Trigger an immediate save so localStorage matches the network state right away
+      // Pass the freshly loaded state to avoid saving a stale ref before React applies setState
+      console.log('[useMultiplayerSync] Network state loaded, triggering immediate save');
+      game.saveNow?.(loadedState);
     }
-  }, [multiplayer?.initialState, game]);
+  }, [multiplayer, multiplayer?.initialState, game]);
 
   // Apply a remote action to the local game state
   const applyRemoteAction = useCallback((action: GameAction) => {
@@ -148,6 +153,11 @@ export function useMultiplayerSync() {
       case 'createBridges':
         // Create bridges along a drag path (for road/rail drags across water)
         game.finishTrackDrag(action.pathTiles, action.trackType, true); // isRemote = true
+        break;
+        
+      case 'upgrade':
+        // Apply service building upgrade from another player
+        game.upgradeServiceBuilding(action.x, action.y, true); // isRemote = true
         break;
         
       case 'fullState':
@@ -257,6 +267,22 @@ export function useMultiplayerSync() {
     
     return () => {
       game.setBridgeCallback(null);
+    };
+  }, [multiplayer, multiplayer?.connectionState, game]);
+
+  // Register callback to broadcast upgrades
+  useEffect(() => {
+    if (!multiplayer || multiplayer.connectionState !== 'connected') {
+      game.setUpgradeCallback(null);
+      return;
+    }
+    
+    game.setUpgradeCallback(({ x, y }) => {
+      multiplayer.dispatchAction({ type: 'upgrade', x, y });
+    });
+    
+    return () => {
+      game.setUpgradeCallback(null);
     };
   }, [multiplayer, multiplayer?.connectionState, game]);
 

@@ -1,7 +1,7 @@
 // Consolidated GameContext for the SimCity-like game
 'use client';
 
-import React, { createContext, useCallback, useContext, useEffect, useState, useRef } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { compressToUTF16, decompressFromUTF16 } from 'lz-string';
 import { serializeAndCompressAsync } from '@/lib/saveWorkerManager';
 import { simulateTick } from '@/lib/simulation';
@@ -64,17 +64,19 @@ type GameContextValue = {
   setTaxRate: (rate: number) => void;
   setActivePanel: (panel: GameState['activePanel']) => void;
   setBudgetFunding: (key: keyof Budget, funding: number) => void;
-  upgradeServiceBuilding: (x: number, y: number) => boolean; // Returns true if upgrade succeeded
+  upgradeServiceBuilding: (x: number, y: number, isRemote?: boolean) => boolean; // Returns true if upgrade succeeded
   placeAtTile: (x: number, y: number, isRemote?: boolean) => void;
   setPlaceCallback: (callback: ((args: { x: number; y: number; tool: Tool }) => void) | null) => void;
   finishTrackDrag: (pathTiles: { x: number; y: number }[], trackType: 'road' | 'rail', isRemote?: boolean) => void; // Create bridges after road/rail drag
   setBridgeCallback: (callback: ((args: { pathTiles: { x: number; y: number }[]; trackType: 'road' | 'rail' }) => void) | null) => void;
+  setUpgradeCallback: (callback: ((args: { x: number; y: number }) => void) | null) => void;
   connectToCity: (cityId: string) => void;
   discoverCity: (cityId: string) => void;
   checkAndDiscoverCities: (onDiscover?: (city: { id: string; direction: 'north' | 'south' | 'east' | 'west'; name: string }) => void) => void;
   setDisastersEnabled: (enabled: boolean) => void;
   newGame: (name?: string, size?: number) => void;
-  loadState: (stateString: string) => boolean;
+  loadState: (stateString: string) => GameState | null;
+  saveNow: (stateOverride?: GameState) => Promise<void>;
   exportState: () => string;
   generateRandomCity: () => void;
   expandCity: () => void;
@@ -659,6 +661,7 @@ export function GameProvider({ children, startFresh = false }: { children: React
   // Callback for multiplayer action broadcast
   const placeCallbackRef = useRef<((args: { x: number; y: number; tool: Tool }) => void) | null>(null);
   const bridgeCallbackRef = useRef<((args: { pathTiles: { x: number; y: number }[]; trackType: 'road' | 'rail' }) => void) | null>(null);
+  const upgradeCallbackRef = useRef<((args: { x: number; y: number }) => void) | null>(null);
   
   // Sprite pack state
   const [currentSpritePack, setCurrentSpritePack] = useState<SpritePack>(() => getSpritePack(DEFAULT_SPRITE_PACK_ID));
@@ -712,7 +715,12 @@ export function GameProvider({ children, startFresh = false }: { children: React
   // PERF: Just mark that state has changed - defer expensive deep copy to actual save time
   const stateChangedRef = useRef(false);
   const latestStateRef = useRef(state);
-  latestStateRef.current = state;
+  
+  // CRITICAL: Use useLayoutEffect for synchronous update before paint
+  // This ensures placeAtTile multiplayer broadcasts always read current tool, not stale ref
+  useLayoutEffect(() => {
+    latestStateRef.current = state;
+  }, [state]);
   
   useEffect(() => {
     if (!hasLoadedRef.current) {
@@ -786,6 +794,28 @@ export function GameProvider({ children, startFresh = false }: { children: React
         clearInterval(saveIntervalRef.current);
       }
     };
+  }, []);
+
+  // Allow callers (e.g., multiplayer sync) to trigger an immediate save to localStorage
+  const saveNow = useCallback(async (stateOverride?: GameState) => {
+    if (!hasLoadedRef.current) return;
+    if (saveInProgressRef.current) return;
+
+    saveInProgressRef.current = true;
+    stateChangedRef.current = false;
+    setIsSaving(true);
+
+    try {
+      const stateToSave = stateOverride ?? latestStateRef.current;
+      await saveGameStateAsync(stateToSave);
+      setHasExistingGame(true);
+      lastSaveTimeRef.current = Date.now();
+    } catch (e) {
+      console.error('Immediate save failed:', e);
+    } finally {
+      saveInProgressRef.current = false;
+      setIsSaving(false);
+    }
   }, []);
 
   // PERF: Track tick count to only sync UI-visible changes to React periodically
@@ -974,7 +1004,7 @@ export function GameProvider({ children, startFresh = false }: { children: React
     }
   }, []);
 
-  const upgradeServiceBuildingHandler = useCallback((x: number, y: number) => {
+  const upgradeServiceBuildingHandler = useCallback((x: number, y: number, isRemote = false) => {
     let upgradeSucceeded = false;
     setState((prev) => {
       const upgradedState = upgradeServiceBuilding(prev, x, y);
@@ -984,6 +1014,12 @@ export function GameProvider({ children, startFresh = false }: { children: React
       }
       return prev;
     });
+    
+    // Broadcast to multiplayer if this is a local action (not remote)
+    if (!isRemote && upgradeSucceeded && upgradeCallbackRef.current) {
+      upgradeCallbackRef.current({ x, y });
+    }
+    
     return upgradeSucceeded;
   }, []);
 
@@ -1104,6 +1140,10 @@ export function GameProvider({ children, startFresh = false }: { children: React
   const setBridgeCallback = useCallback((callback: ((args: { pathTiles: { x: number; y: number }[]; trackType: 'road' | 'rail' }) => void) | null) => {
     bridgeCallbackRef.current = callback;
   }, []);
+  
+  const setUpgradeCallback = useCallback((callback: ((args: { x: number; y: number }) => void) | null) => {
+    upgradeCallbackRef.current = callback;
+  }, []);
 
   const setSpritePack = useCallback((packId: string) => {
     const pack = getSpritePack(packId);
@@ -1135,7 +1175,7 @@ export function GameProvider({ children, startFresh = false }: { children: React
     }));
   }, []);
 
-  const loadState = useCallback((stateString: string): boolean => {
+  const loadState = useCallback((stateString: string): GameState | null => {
     try {
       const parsed = JSON.parse(stateString);
       // Validate it has essential properties
@@ -1202,17 +1242,19 @@ export function GameProvider({ children, startFresh = false }: { children: React
           }
         }
         // Increment gameVersion to clear vehicles/entities when loading a new state
-        setState((prev) => ({
+        const migratedState: GameState = {
           ...(parsed as GameState),
-          gameVersion: (prev.gameVersion ?? 0) + 1,
-        }));
-        return true;
+          gameVersion: (state.gameVersion ?? 0) + 1,
+        };
+
+        setState(migratedState);
+        return migratedState;
       }
-      return false;
+      return null;
     } catch {
-      return false;
+      return null;
     }
-  }, []);
+  }, [state.gameVersion]);
 
   const exportState = useCallback((): string => {
     return JSON.stringify(state);
@@ -1641,12 +1683,14 @@ export function GameProvider({ children, startFresh = false }: { children: React
     setPlaceCallback,
     finishTrackDrag,
     setBridgeCallback,
+    setUpgradeCallback,
     connectToCity,
     discoverCity,
     checkAndDiscoverCities,
     setDisastersEnabled,
     newGame,
     loadState,
+    saveNow,
     exportState,
     generateRandomCity,
     expandCity,
